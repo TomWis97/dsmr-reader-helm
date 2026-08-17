@@ -1,0 +1,139 @@
+## dsmr-reader Helm chart
+##
+## Deploys DSMR Reader in "server_remote_datalogger" mode: web UI + backend
+## worker + the API endpoint that a remote datalogger (e.g. a Raspberry Pi
+## running the same image in "remote_datalogger" mode) pushes P1 telegrams
+## to. It does NOT run a local datalogger and does NOT run a database -
+## point `database.host` at your own PostgreSQL instance.
+##
+## This chart intentionally keeps very few knobs. Anything not exposed here
+## (extra DSMR_READER/DJANGO_* env vars, HTTP basic auth, client-cert auth,
+## etc.) can be set via `extraEnv`.
+
+image:
+  repository: ghcr.io/xirixiz/dsmr-reader-docker
+  tag: "6"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+## Keep this at 1. The container also runs the `dsmr_backend` worker and
+## runs Django migrations/collectstatic/superuser-sync on every start;
+## running more than one copy at a time is not safe.
+replicaCount: 1
+
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+## In-cluster Service in front of nginx.
+service:
+  port: 80
+
+## Standard Kubernetes Ingress. RKE2's bundled Traefik watches Ingress
+## objects by default, so this works without needing Traefik CRDs.
+ingress:
+  enabled: true
+  className: traefik
+  hostname: dsmr.example.com
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""
+
+## Timezone used by DSMR Reader itself (DJANGO_TIME_ZONE). This does not
+## need to match the node/cluster timezone.
+timezone: Europe/Amsterdam
+
+django:
+  allowedHosts: "*"
+  ## e.g. "https://dsmr.example.com" - required by Django >=4 CSRF checks
+  ## once you're behind an Ingress. Defaults to the ingress hostname below
+  ## when left empty and ingress is enabled.
+  csrfTrustedOrigins: ""
+
+## Your externally-managed PostgreSQL (e.g. a container on a Synology NAS).
+## This chart never deploys a database.
+database:
+  host: ""
+  port: 5432
+  name: dsmrreader
+  user: dsmrreader
+
+admin:
+  username: admin
+
+## Secrets (DJANGO_SECRET_KEY, database password, admin password). Either
+## point at a Secret you manage yourself via `existingSecret` (recommended
+## for GitOps/ArgoCD - keeps random/sensitive values out of values.yaml and
+## out of Helm's own diffing), or let the chart create one from the plain
+## values below (fine for sealed-secrets/SOPS-encrypted values files).
+##
+## existingSecret must contain the keys: django-secret-key,
+## database-password, admin-password
+secrets:
+  existingSecret: ""
+  djangoSecretKey: ""
+  databasePassword: ""
+  adminPassword: ""
+
+## Persistent storage for /app/backups (DSMR Reader's built-in DB backup
+## feature). Disable to use an ephemeral emptyDir instead.
+persistence:
+  backups:
+    enabled: true
+    size: 5Gi
+    storageClassName: ""
+    existingClaim: ""
+
+## Deny-all-by-default NetworkPolicies, with narrow allow rules for what
+## this chart actually needs: DNS, the database, and inbound from the
+## ingress controller. Adjust the selectors below if your cluster's CoreDNS
+## / Traefik pods aren't labelled the RKE2 defaults.
+networkPolicy:
+  enabled: true
+
+  ## CIDR of your external PostgreSQL host (e.g. "192.168.1.50/32"). Required
+  ## when networkPolicy.enabled is true.
+  database:
+    cidr: ""
+
+  ingressController:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: rke2-traefik
+
+  dns:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+    podSelector:
+      matchLabels:
+        k8s-app: kube-dns
+
+  ## Raw NetworkPolicyPeer/port lists, appended as-is, for optional DSMR
+  ## Reader integrations (MQTT, InfluxDB, PVOutput, MinderGas, Dropbox,
+  ## weather...) that need extra egress.
+  extraEgress: []
+  extraIngress: []
+
+## Extra plain env vars, e.g. to enable an optional DSMR Reader integration.
+## - name: DSMRREADER_MQTT_...
+##   value: "..."
+extraEnv: []

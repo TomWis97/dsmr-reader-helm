@@ -1,0 +1,33 @@
+DSMR Reader has been deployed as "{{ include "dsmr-reader.fullname" . }}" in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.ingress.enabled }}
+
+Web UI: http{{ if .Values.ingress.tls.enabled }}s{{ end }}://{{ .Values.ingress.hostname }}
+{{- else }}
+
+Ingress is disabled - reach the app via:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "dsmr-reader.fullname" . }} 8080:{{ .Values.service.port }}
+{{- end }}
+
+Log in with the admin user configured in this release ({{ .Values.admin.username }}), then under
+Admin > Datalogger > API settings, enable the API and set/copy its auth key - your remote
+datalogger (e.g. the Raspberry Pi) needs that same key in DSMRREADER_REMOTE_DATALOGGER_API_KEYS.
+
+Things worth double-checking for your cluster:
+  * networkPolicy.ingressController / networkPolicy.dns selectors assume RKE2's bundled Traefik
+    and CoreDNS default labels. Verify with:
+      kubectl -n kube-system get pods --show-labels | grep -Ei 'traefik|coredns'
+    and adjust values if they differ.
+  * networkPolicy.database.cidr must be set (egress is deny-by-default otherwise the pod can
+    never reach your PostgreSQL host).
+  * This container runs as root (matching how the upstream image's s6-overlay entrypoint is
+    designed to run) but with the root filesystem read-only and capabilities dropped down to
+    just CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID/NET_BIND_SERVICE - see README.md for why non-root + added
+    capabilities doesn't actually work here. That's rejected by the "restricted" Pod Security
+    Standard, so this release's namespace must enforce "baseline" (or looser) PSA. If the Pod
+    never appears (Deployment shows "deployed" but `kubectl get pods` shows nothing), this is
+    almost certainly why: check `kubectl get events -n {{ .Release.Namespace }}` for a
+    PodSecurity "forbidden" message.
+  * The container image bundles nginx, gunicorn and the dsmr_backend worker as one process tree.
+    Liveness/readiness probes only observe the nginx+gunicorn web path, so a wedged backend
+    worker won't trigger a restart on its own.

@@ -1,0 +1,208 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dsmr-reader.fullname" . }}
+  labels:
+    {{- include "dsmr-reader.labels" . | nindent 4 }}
+spec:
+  # Never scale beyond 1: the container also runs the dsmr_backend worker and
+  # re-runs Django migrate/collectstatic/superuser-sync on every start, none
+  # of which are safe to run from two copies concurrently.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "dsmr-reader.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "dsmr-reader.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "dsmr-reader.fullname" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dsmr-reader
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # This image's s6-overlay entrypoint is designed to start as root:
+          # it chowns its writable directories to the "app" user (uid 1000,
+          # gid 999 - `useradd -U -r` picked the group from the system GID
+          # range, independently of the explicit `-u 1000`) and then drops
+          # into that user per-service via `s6-setuidgid`, which needs real
+          # CAP_SETUID/CAP_SETGID to succeed. Kubernetes *looks* like it lets
+          # you avoid all this by running as uid 1000 directly and adding
+          # just the needed capabilities - but capabilities added to a
+          # non-root container only land in the bounding set, not the
+          # effective/ambient sets a non-root process actually gets to use,
+          # on common containerd/runc setups (verified on RKE2 v1.35/
+          # containerd 2.2: CapEff/CapAmb both stayed all-zero). So this
+          # container runs as root like the image intends, hardened down to
+          # the six capabilities it actually exercises - nothing about the
+          # *cluster* is unusual here, this is standard non-root
+          # ambient-capability behavior.
+          #
+          # NET_BIND_SERVICE is in that list even though nginx listens on
+          # 8080 (a normal port) below and never uses it: /usr/sbin/nginx was
+          # `setcap cap_net_bind_service=+ep` at image build time,
+          # unconditionally. The kernel refuses to exec *any* binary whose
+          # file capabilities aren't a subset of the calling process's own
+          # capability bounding set - it doesn't matter that we don't want
+          # or need that capability, only that the binary carries it.
+          # Dropping it from `add` here just breaks nginx outright with
+          # "Operation not permitted", it doesn't reduce what nginx ends up
+          # able to do. (allowPrivilegeEscalation: false works fine once this
+          # capability is present - it isn't the no_new_privs mechanism at
+          # fault here, despite how similar the symptom looks.)
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: [ALL]
+              # FOWNER: chmod on a path it already chowned to another uid
+              # moments earlier (e.g. /run/gunicorn). DAC_OVERRIDE: several
+              # init scripts write config files into directories they just
+              # handed off to uid 1000 (e.g. nginx's server-snippets) -
+              # normal root bypasses file permission bits for that, but only
+              # via this capability, which isn't implicit once ALL is
+              # dropped. NET_BIND_SERVICE: see below.
+              add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            # Web UI + backend worker + remote-datalogger API receiver, no
+            # local serial datalogger.
+            - name: CONTAINER_RUN_MODE
+              value: server_remote_datalogger
+            - name: NGINX_LISTEN_PORT
+              value: "8080"
+            - name: DJANGO_TIME_ZONE
+              value: {{ .Values.timezone | quote }}
+            - name: DJANGO_ALLOWED_HOSTS
+              value: {{ .Values.django.allowedHosts | quote }}
+            {{- with (include "dsmr-reader.csrfTrustedOrigins" .) }}
+            - name: DJANGO_CSRF_TRUSTED_ORIGINS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: DJANGO_DATABASE_HOST
+              value: {{ required "database.host is required" .Values.database.host | quote }}
+            - name: DJANGO_DATABASE_PORT
+              value: {{ .Values.database.port | quote }}
+            - name: DJANGO_DATABASE_NAME
+              value: {{ .Values.database.name | quote }}
+            - name: DJANGO_DATABASE_USER
+              value: {{ .Values.database.user | quote }}
+            - name: DJANGO_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dsmr-reader.secretName" . }}
+                  key: database-password
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dsmr-reader.secretName" . }}
+                  key: django-secret-key
+            - name: DSMRREADER_ADMIN_USER
+              value: {{ .Values.admin.username | quote }}
+            - name: DSMRREADER_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dsmr-reader.secretName" . }}
+                  key: admin-password
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: run
+              mountPath: /run
+            - name: defaults
+              mountPath: /defaults
+            - name: static
+              mountPath: /var/www/dsmrreader
+            - name: tmp
+              mountPath: /tmp
+            - name: backups
+              mountPath: /app/backups
+            - name: varlog
+              mountPath: /var/log
+            # nginx's fastcgi/scgi/uwsgi temp paths aren't overridden in the
+            # image's nginx.conf (only client_body/proxy are), so they fall
+            # back to the Debian package's compiled-in default under here.
+            - name: varlibnginx
+              mountPath: /var/lib/nginx
+          # Migrations/collectstatic/superuser-sync run on every start and
+          # can take a while on the first run - give it room before the
+          # liveness/readiness probes kick in.
+          startupProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            failureThreshold: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthcheck
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: defaults
+          emptyDir: {}
+        - name: static
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: varlog
+          emptyDir: {}
+        - name: varlibnginx
+          emptyDir: {}
+        - name: backups
+          {{- if .Values.persistence.backups.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "dsmr-reader.backupsClaimName" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

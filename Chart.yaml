@@ -1,0 +1,19 @@
+apiVersion: v2
+name: dsmr-reader
+description: >-
+  DSMR Reader server (web UI + backend + remote-datalogger receiver) for Dutch
+  P1 smart meters, running the xirixiz/dsmr-reader-docker image on Kubernetes.
+type: application
+version: 0.1.0
+appVersion: "6"
+home: https://github.com/dsmrreader/dsmr-reader
+sources:
+  - https://github.com/dsmrreader/dsmr-reader
+  - https://github.com/xirixiz/dsmr-reader-docker
+keywords:
+  - dsmr
+  - p1
+  - energy
+  - smart-meter
+maintainers:
+  - name: TomWis97
