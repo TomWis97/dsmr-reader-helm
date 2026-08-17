@@ -16,12 +16,12 @@ directories to the non-root `app` user (uid 1000, gid 999), then drops into that
 
 It's tempting to instead run the container directly as uid 1000 and add just the capabilities it needs
 via `securityContext.capabilities.add`, avoiding root entirely - this chart originally did exactly that.
-It doesn't work in practice: on common containerd/runc setups (confirmed on RKE2 v1.35 / containerd 2.2),
-capabilities added to a *non-root* container only land in the capability bounding set, not the
-effective/ambient sets the process can actually use, so every `s6-setuidgid` call fails with "unable to
-set supplementary group list: Operation not permitted" and the app never starts. This isn't
-cluster-specific misconfiguration, it's standard Linux capability behavior for non-root processes - so
-this chart instead runs the container as root, same as the image intends, hardened down to only the six
+It doesn't work in practice: on common containerd/runc setups, capabilities added to a *non-root*
+container only land in the capability bounding set, not the effective/ambient sets the process can
+actually use, so every `s6-setuidgid` call fails with "unable to set supplementary group list: Operation
+not permitted" and the app never starts. This is standard Linux capability behavior for non-root
+processes, not a misconfiguration to chase - so this chart instead runs the container as root, same as
+the image intends, hardened down to only the six
 capabilities it actually exercises (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`,
 `NET_BIND_SERVICE`) with everything else dropped, `allowPrivilegeEscalation: false`, and a read-only root
 filesystem.
@@ -86,28 +86,28 @@ copy its auth key - your remote datalogger needs that same key in
 
 ## Tested
 
-Deployed end-to-end on a real RKE2 v1.35 cluster (containerd 2.2) enforcing "restricted" Pod Security by
-default cluster-wide, against a throwaway PostgreSQL pod standing in for an external database, through the
-real Traefik Ingress. Confirmed: pod reaches `Running 1/1`; `/healthcheck` returns `200` both directly and
-through Ingress; migrations/collectstatic/admin-user-sync all complete; the root filesystem is genuinely
-read-only (`touch` inside `/app` fails); egress to an arbitrary external IP is genuinely blocked by the
-NetworkPolicy; `gunicorn`/`dsmr_backend` run as the unprivileged `app` user and nginx's *worker* processes
-(the ones parsing untrusted HTTP) run as `nobody` - only the nginx master and s6 supervisors stay root,
-which nothing short of patching the image can change.
+Deployed end-to-end on a real RKE2 cluster enforcing "restricted" Pod Security by default, against a
+throwaway PostgreSQL pod standing in for an external database, through a real Traefik Ingress. Confirmed:
+pod reaches `Running 1/1`; `/healthcheck` returns `200` both directly and through Ingress;
+migrations/collectstatic/admin-user-sync all complete; the root filesystem is genuinely read-only (`touch`
+inside `/app` fails); egress to an arbitrary external IP is genuinely blocked by the NetworkPolicy;
+`gunicorn`/`dsmr_backend` run as the unprivileged `app` user and nginx's *worker* processes (the ones
+parsing untrusted HTTP) run as `nobody` - only the nginx master and s6 supervisors stay root, which
+nothing short of patching the image can change.
 
-Not exercised in that test: `persistence.backups.enabled=true` against a real StorageClass (the test
-cluster has none) - nothing in the image chowns `/app/backups` itself, so `fsGroup: 999` (set on the pod)
-is what's relied on to make a dynamically-provisioned PVC there group-writable for the `app` user; this is
-standard Kubernetes behavior, not something specific to this image, but wasn't verified live here.
+Not exercised: `persistence.backups.enabled=true` against a real PVC/StorageClass (none was available
+during testing). Nothing in the image chowns `/app/backups` itself, so `fsGroup: 999` (set on the pod) is
+what's relied on to make a dynamically-provisioned PVC there group-writable for the `app` user - standard
+Kubernetes behavior, but unverified end-to-end here.
 
 ## Known limitations
 
 - If you ever point `database.host` at a Kubernetes Service (rather than a genuinely external host, the
   intended use case), also set `networkPolicy.database.cidr` to the *backend pod's* IP, not the Service's
-  ClusterIP. On this cluster's Calico setup, egress NetworkPolicy evaluates the post-DNAT destination for
-  in-cluster Services, so an ipBlock matching only the ClusterIP silently blocks the connection. This
-  doesn't affect a real external database - there's no DNAT involved - it only matters if you ever swap in
-  an in-cluster stand-in.
+  ClusterIP. With Calico, egress NetworkPolicy evaluates the post-DNAT destination for in-cluster Services,
+  so an ipBlock matching only the ClusterIP silently blocks the connection. This doesn't affect a real
+  external database - there's no DNAT involved - it only matters if you ever swap in an in-cluster
+  stand-in.
 - nginx, gunicorn and the `dsmr_backend` worker each get their own dedicated `s6-log` process that writes
   rotated logs to `/var/log/<service>/...` inside the container - none of that output is relayed to the
   container's own stdout/stderr, so it will **not** show up in `kubectl logs`. Only the startup banner and

@@ -49,7 +49,7 @@ real bugs here were only found by actually booting the container):
    (read-only git only) unless explicitly told to.
 
 One caveat from that testing: **NetworkPolicy egress to a Kubernetes Service ClusterIP behaves differently
-from egress to a genuinely external IP** on this cluster's Calico setup - egress policy is evaluated
+from egress to a genuinely external IP** with Calico - egress policy is evaluated
 against the *post-DNAT* destination (the backend pod's IP) for in-cluster Services, so an `ipBlock`
 matching only the Service's ClusterIP silently blocks the connection. If you stand in a throwaway
 in-cluster Postgres for testing, point `networkPolicy.database.cidr` at the **pod IP**, not the Service
@@ -66,7 +66,7 @@ deployment target (a genuinely external NAS IP has no DNAT involved).
   admin-user sync all re-run on every start, and `dsmr_backend` is a singleton-style poller - two replicas
   racing each other is not safe. `strategy.type: Recreate` for the same reason.
 - `service.yaml`, `ingress.yaml` - standard ClusterIP Service + Ingress (`ingressClassName: traefik` by
-  default, matching this cluster's bundled Traefik).
+  default, matching RKE2's bundled Traefik).
 - `networkpolicy.yaml` - deny-all-by-default with narrow allows: DNS, the external database
   (`networkPolicy.database.cidr`, an `ipBlock`), and inbound from the ingress controller. `extraIngress`/
   `extraEgress` values are raw passthrough lists for optional DSMR Reader integrations (MQTT, InfluxDB,
@@ -96,13 +96,13 @@ exact order:
    `CAP_CHOWN`) to pre-chown the writable volumes. It failed at runtime with `s6-applyuidgid: fatal: unable
    to set supplementary group list: Operation not permitted`, because `gunicorn`/`dsmr_backend` are
    launched via `s6-setuidgid app` (see `svc-dsmr-webinterface/run`, `svc-dsmr-backend/run` in
-   `dsmr-reader-docker`), which calls `setgroups()` - and on this cluster's containerd/runc,
-   capabilities added to a *non-root* container via `securityContext.capabilities.add` only land in the
-   capability **bounding** set, not the effective/ambient sets a non-root process actually gets to use at
-   exec time (confirmed directly: `cat /proc/1/status` inside the running container showed `CapBnd`
-   correctly populated but `CapEff`/`CapPrm`/`CapAmb` all zero). This is standard Linux capability
-   semantics for non-root processes, not a cluster misconfiguration - don't "fix" it by chasing a
-   different capability combination on a non-root container, it will not work on this containerd version.
+   `dsmr-reader-docker`), which calls `setgroups()` - and on containerd/runc, capabilities added to a
+   *non-root* container via `securityContext.capabilities.add` only land in the capability **bounding**
+   set, not the effective/ambient sets a non-root process actually gets to use at exec time (confirmed
+   directly: `cat /proc/1/status` inside the running container showed `CapBnd` correctly populated but
+   `CapEff`/`CapPrm`/`CapAmb` all zero, on containerd 2.2). This is standard Linux capability semantics for
+   non-root processes, not something to fix by chasing a different capability combination on a non-root
+   container - it won't work.
 2. **So the container runs as root instead** (`runAsUser: 0`), matching how the vendor's s6-overlay
    entrypoint is actually designed to run (root at boot, drops per-service via `s6-setuidgid`), but with
    `capabilities.drop: [ALL]` and only six explicit capabilities added back - see the inline comments in
@@ -163,19 +163,18 @@ be changed without patching the image.
 
 ## Known limitations (also in README.md - keep both in sync)
 
-- `networkPolicy.ingressController`/`networkPolicy.dns` default to this cluster's actual Traefik/CoreDNS
-  pod labels (`app.kubernetes.io/name: rke2-traefik`, `k8s-app: kube-dns`, confirmed live - note it's
-  `rke2-traefik`, *not* the more generic `traefik` a first guess would produce). Re-verify with `kubectl
-  -n kube-system get pods --show-labels` if deploying to a different cluster.
+- `networkPolicy.ingressController`/`networkPolicy.dns` default to RKE2's actual Traefik/CoreDNS pod
+  labels (`app.kubernetes.io/name: rke2-traefik`, `k8s-app: kube-dns`, verified against a running RKE2
+  cluster - note it's `rke2-traefik`, *not* the more generic `traefik` a first guess would produce).
+  Re-verify with `kubectl -n kube-system get pods --show-labels` on any other cluster.
 - nginx/gunicorn/backend logs are captured into per-service `/var/log/<service>/` files by dedicated
   `s6-log` processes and never reach the container's own stdout/stderr - only the startup banner and the
   vendor init scripts' own `_info`/`_warn`/`_error` messages (which write directly to fd 2) show up in
   `kubectl logs`. To see nginx/gunicorn/backend output, `kubectl exec` in and read under `/var/log/`.
-- `persistence.backups.enabled=true` against a real PVC/StorageClass has not been exercised in live
-  testing (the test cluster has no default StorageClass). Nothing in the vendor image chowns
-  `/app/backups` itself, so `fsGroup: 999` on the pod is what's relied on to make a dynamically-provisioned
-  PVC there group-writable for the `app` user - standard Kubernetes behavior, but unverified end-to-end
-  here.
+- `persistence.backups.enabled=true` against a real PVC/StorageClass has not been exercised live (no
+  StorageClass was available during testing). Nothing in the vendor image chowns `/app/backups` itself, so
+  `fsGroup: 999` on the pod is what's relied on to make a dynamically-provisioned PVC there group-writable
+  for the `app` user - standard Kubernetes behavior, but unverified end-to-end.
 - The remote datalogger's API auth key (`DSMRREADER_REMOTE_DATALOGGER_API_KEYS` on the Raspberry Pi side)
   is generated/managed through the DSMR Reader admin UI (`Admin > Datalogger > API settings`) after first
   login - it lives in the application database, not in any chart value, so there's nothing for this chart

@@ -40,35 +40,16 @@ spec:
         - name: dsmr-reader
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # This image's s6-overlay entrypoint is designed to start as root:
-          # it chowns its writable directories to the "app" user (uid 1000,
-          # gid 999 - `useradd -U -r` picked the group from the system GID
-          # range, independently of the explicit `-u 1000`) and then drops
-          # into that user per-service via `s6-setuidgid`, which needs real
-          # CAP_SETUID/CAP_SETGID to succeed. Kubernetes *looks* like it lets
-          # you avoid all this by running as uid 1000 directly and adding
-          # just the needed capabilities - but capabilities added to a
-          # non-root container only land in the bounding set, not the
-          # effective/ambient sets a non-root process actually gets to use,
-          # on common containerd/runc setups (verified on RKE2 v1.35/
-          # containerd 2.2: CapEff/CapAmb both stayed all-zero). So this
-          # container runs as root like the image intends, hardened down to
-          # the six capabilities it actually exercises - nothing about the
-          # *cluster* is unusual here, this is standard non-root
-          # ambient-capability behavior.
-          #
-          # NET_BIND_SERVICE is in that list even though nginx listens on
-          # 8080 (a normal port) below and never uses it: /usr/sbin/nginx was
-          # `setcap cap_net_bind_service=+ep` at image build time,
-          # unconditionally. The kernel refuses to exec *any* binary whose
-          # file capabilities aren't a subset of the calling process's own
-          # capability bounding set - it doesn't matter that we don't want
-          # or need that capability, only that the binary carries it.
-          # Dropping it from `add` here just breaks nginx outright with
-          # "Operation not permitted", it doesn't reduce what nginx ends up
-          # able to do. (allowPrivilegeEscalation: false works fine once this
-          # capability is present - it isn't the no_new_privs mechanism at
-          # fault here, despite how similar the symptom looks.)
+          # Runs as root, not the image's baked-in "app" user (uid 1000, gid
+          # 999): the vendor s6-overlay entrypoint starts as root and drops
+          # into "app" per-service via `s6-setuidgid`, and on common
+          # containerd/runc setups a non-root container's added capabilities
+          # only land in the bounding set, not the effective/ambient sets
+          # `s6-setuidgid` actually needs - so "run as 1000, add just what's
+          # needed" fails outright. See CLAUDE.md ("Why the container runs as
+          # root") for the full story and how each capability below was
+          # derived, including why NET_BIND_SERVICE is here despite nginx
+          # listening on a normal port (8080, set below).
           securityContext:
             runAsNonRoot: false
             runAsUser: 0
@@ -84,7 +65,10 @@ spec:
               # handed off to uid 1000 (e.g. nginx's server-snippets) -
               # normal root bypasses file permission bits for that, but only
               # via this capability, which isn't implicit once ALL is
-              # dropped. NET_BIND_SERVICE: see below.
+              # dropped. NET_BIND_SERVICE: nginx's binary carries this as a
+              # file capability (build-time `setcap`, unused at runtime here)
+              # and exec fails outright without it in the bounding set -
+              # see CLAUDE.md for why.
               add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, NET_BIND_SERVICE]
           ports:
             - name: http
