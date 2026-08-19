@@ -36,6 +36,36 @@ spec:
         fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
+      # Some image builds' s6-overlay ships a legacy-style "user" bundle definition
+      # (etc/s6-overlay/s6-rc.d/user/, no `type` file) and self-heals it at boot by
+      # writing into that tree - not just the missing `type` file, but sibling entries
+      # too (observed: `mkdir /etc/s6-overlay/s6-rc.d/user2`). That fails outright under
+      # `readOnlyRootFilesystem: true` ("cannot create .../user/type: Read-only file
+      # system"), silently wedging the container before any app process starts (`ps -ef`
+      # shows only the s6 supervisor tree). Confirmed image-version-dependent: reproduced
+      # live against ghcr.io/xirixiz/dsmr-reader-docker:6.2.0
+      # (sha256:5df3a7132cd0b86106a2929a25a9aeffc68efa68c8b0f2e46cd2a886cd8720f3), fixed
+      # by copying the whole s6-rc.d tree into a writable emptyDir before boot. A
+      # narrower fix (only /etc/s6-overlay/s6-rc.d/user writable, or just the `type`
+      # file via a ConfigMap subPath) was tried first and empirically failed - the
+      # migration writes elsewhere in s6-rc.d/, not just under user/.
+      initContainers:
+        - name: seed-s6-rc-d
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c", "cp -a /etc/s6-overlay/s6-rc.d/. /seed/"]
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: s6rcd
+              mountPath: /seed
       containers:
         - name: dsmr-reader
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -135,6 +165,10 @@ spec:
             # back to the Debian package's compiled-in default under here.
             - name: varlibnginx
               mountPath: /var/lib/nginx
+            # See the initContainer above: some image builds need to write into
+            # this tree at boot, which a plain read-only rootfs blocks.
+            - name: s6rcd
+              mountPath: /etc/s6-overlay/s6-rc.d
           # Migrations/collectstatic/superuser-sync run on every start and
           # can take a while on the first run - give it room before the
           # liveness/readiness probes kick in.
@@ -170,6 +204,8 @@ spec:
         - name: varlog
           emptyDir: {}
         - name: varlibnginx
+          emptyDir: {}
+        - name: s6rcd
           emptyDir: {}
         - name: backups
           {{- if .Values.persistence.backups.enabled }}

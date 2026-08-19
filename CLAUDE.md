@@ -135,6 +135,18 @@ exact order:
      `client_body_temp_path`/`proxy_temp_path` (both redirected to `/run/nginx/...`), not
      `fastcgi_temp_path`/`scgi_temp_path`/`uwsgi_temp_path`, which fall back to the Debian package's
      compiled-in default under `/var/lib/nginx/`.
+   - `/etc/s6-overlay/s6-rc.d` - found the same way, but image-version-dependent rather than a fixed
+     property of the image: some builds' s6-overlay ships a legacy-style `user` bundle (a directory with
+     `contents.d/` but no `type` file) and self-heals it at boot by writing into that tree - not just the
+     missing `type` file, but sibling entries too (`mkdir /etc/s6-overlay/s6-rc.d/user2` was observed).
+     Reproduced live against `ghcr.io/xirixiz/dsmr-reader-docker:6.2.0`
+     (`sha256:5df3a7132cd0b86106a2929a25a9aeffc68efa68c8b0f2e46cd2a886cd8720f3`) after the plain `:6` tag
+     also failed the same way, ruling out a stale cached image as the cause. A plain `emptyDir` can't be
+     mounted directly over this path (it would wipe the pre-baked service definitions the rest of s6-rc.d
+     needs), and a narrower fix mounting just `user/` or just the `type` file (via a ConfigMap `subPath`)
+     both failed too - the migration writes elsewhere in the tree. The working fix is an `initContainer`
+     (`seed-s6-rc-d` in `deployment.yaml`) that `cp -a`s the image's own `/etc/s6-overlay/s6-rc.d` into a
+     writable `emptyDir`, which the main container then mounts over the same path.
 
 **The GID is 999, not 1000.** The image's Dockerfile does `useradd -r -u 1000 -U -d /app -s /bin/false
 app` - the explicit `-u 1000` sets the *user* ID, but `-U` (create a matching user-private group) combined

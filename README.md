@@ -123,3 +123,9 @@ Kubernetes behavior, but unverified end-to-end here.
 - nginx, gunicorn and `dsmr_backend` all run inside one container as one process tree; the
   liveness/readiness probes only observe the nginx+gunicorn web path, so a wedged backend worker alone
   won't trigger a pod restart.
+- Some image builds' s6-overlay tries to self-heal a legacy-style service bundle definition by writing
+  into `/etc/s6-overlay/s6-rc.d` at boot, which a plain read-only root filesystem blocks outright (the pod
+  gets stuck `Running 0/1` with no app process ever starting - `kubectl logs` shows only
+  `cannot create .../user/type: Read-only file system`). An `initContainer` seeds a writable copy of that
+  tree before the main container starts, so this shouldn't surface in practice - noted here in case a
+  future image build needs writes somewhere this fix doesn't already cover.
